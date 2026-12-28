@@ -1,0 +1,459 @@
+-- ================================================================
+-- [meerko-turbo] NUCLEAR prelude v2 — engine-level + userspace
+-- phase 0 (frame 1): setfflag engine flags (PAUSE mesh/texture load until in-game)
+-- phase 1 (frame 1): kill nag UIs (loading screens stay), terrain water flat, bubble chat off
+-- phase 2 (after game.Loaded): disable FX/anim/light/decal/sound on non-player stuff
+-- phase 3 (after HumanoidRootPart): un-pause mesh/texture/voxelizer so world loads cleanly
+-- NO destructive strips, NO material rewrites, NO shadow writes, NO lighting globals.
+-- ================================================================
+
+-- ========== PHASE 0: FFLAG engine tuning ==========
+do
+    local hasSet = type(setfflag) == "function"
+
+    -- permanent flags: packet pump, content provider, render floor, mip skip, D3D11, gray sky
+    local PERM = {
+        -- network pump
+        ClientPacketHealthyAllocationPercent        = "100",
+        ClientPacketMinMicroseconds                 = "0",
+        MaxProcessPacketsStepsPerCyclic             = "50",
+        MaxProcessPacketsJobScaling                 = "100",
+        MaxProcessPacketsStepsAccumulated           = "150",
+        ClientPacketMaxFrameMicroseconds            = "200000",
+        ClientPacketHealthyMsPerSecondLimit         = "1000",
+        ClientPacketUnhealthyContEscMsPerSecond     = "1000",
+
+        -- asset / content provider pipeline
+        AssetProviderWorkflowExecutorSleepMicroSeconds             = "1000",
+        RakNetLoopMs                                                = "1",
+        MaxStreamPacketsPerStep                                     = "128",
+        MaxConsecutiveStreamJobWorkLoad                             = "8",
+        NetAssetInlineBytesPerStep                                  = "65536",
+        ContentProviderJobDutyCycleMicroseconds                     = "8000",
+        MaxContentProviderRunsPerStep                               = "40",
+        MaxContentProviderRunsAccumulated                           = "80",
+        HttpBatchApi_minWaitMs                                      = "0",
+        HttpBatchApi_maxWaitMs                                      = "5",
+        NumConcurrentBatchWorkflowsPerAssetProviderInstance         = "8",
+        TaskSchedulerTasksDefaultMaxTimeMsPerCycle                  = "30",
+        GCReducesQuotaPercent                                       = "0",
+        DynamicTextureManagerPrepareBudgetMicroSeconds              = "8000",
+        DebugDisableExpensiveDedupNetAssetCompare                   = "true",
+
+        -- render floor
+        DebugFRMQualityLevelOverride         = "1",
+        RenderLocalLightUpdatesMax           = "1",
+        RenderLocalLightUpdatesMin           = "1",
+
+        -- graphics backend
+        DebugGraphicsPreferD3D11             = "True",
+        DebugGraphicsPreferD3D11FL10         = "True",
+        GraphicsEnableD3D10Compute           = "True",
+        DebugGraphicsDisableDirect3D11       = "False",
+
+        -- misc
+        FastGPULightCulling3                    = "True",
+        TM2SkipMipsForUnstreamable2             = "True",
+        FixTextureCompositorFramebufferManagement2 = "True",
+        DebugSkyGray                            = "True",
+    }
+
+    -- temp flags: true during load (pause content), revert to false after HRP spawns
+    local TEMP = {
+        DebugRenderMeshPauseContentRequests                 = { "true", "false" },
+        DebugContentProviderSkipPreloadFromTextureManager   = { "true", "false" },
+        DebugPauseVoxelizer                                 = { "true", "false" },
+    }
+
+    if hasSet then
+        for k, v in pairs(PERM) do pcall(setfflag, k, v) end
+        for k, pair in pairs(TEMP) do pcall(setfflag, k, pair[1]) end
+    end
+
+    -- revert TEMP once HumanoidRootPart exists (= we're in-game)
+    task.spawn(function()
+        local Pl = game:GetService("Players")
+        local RS = game:GetService("RunService")
+        local c
+        c = RS.Heartbeat:Connect(function()
+            local lp = Pl.LocalPlayer
+            local ch = lp and lp.Character
+            if not (ch and ch:FindFirstChild("HumanoidRootPart")) then return end
+            c:Disconnect()
+            if hasSet then
+                for k, pair in pairs(TEMP) do pcall(setfflag, k, pair[2]) end
+            end
+            print("[meerko-turbo] phase 3: content requests + voxelizer unpaused")
+        end)
+    end)
+end
+
+-- ========== PHASE 1: nuke nag UIs + terrain + bubble chat (loading screens stay) ==========
+pcall(function()
+    -- loading screens are left alone on purpose (Roblox's default one and the game's own)
+
+    local CORE_NUKE = {
+        ImmersiveBrandedAds=true, PurchasePromptApp=true, CommercePurchaseApp=true,
+        BulkPurchaseApp=true, InExperienceInterventionApp=true, InExperienceCloudPlay=true,
+        InExperienceOverlay=true, CaptureOverlay=true, CaptureManager=true,
+        ScreenshotsCarousel=true, AvatarEditorPromptsApp=true, PublishAssetPrompt=true,
+        RobloxPromptGui=true,
+    }
+
+    local function kill(o)
+        if CORE_NUKE[o.Name] then
+            pcall(function() o.Enabled = false end)
+            pcall(function() o:Destroy() end)
+        end
+    end
+
+    local conns = {}
+    local function watch(par)
+        if not par then return end
+        for _, o in ipairs(par:GetChildren()) do kill(o) end
+        conns[#conns+1] = par.ChildAdded:Connect(kill)
+    end
+
+    pcall(watch, game:GetService("CoreGui"))
+    pcall(function() if gethui then watch(gethui()) end end)
+
+    task.spawn(function()
+        local Pl = game:GetService("Players")
+        local lp = Pl.LocalPlayer or Pl.PlayerAdded:Wait()
+        local pg = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 10)
+        pcall(watch, pg)
+    end)
+
+    task.delay(20, function()
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    end)
+end)
+
+pcall(function()
+    local terr = workspace:FindFirstChildOfClass("Terrain")
+    if terr then
+        terr.WaterWaveSize     = 0
+        terr.WaterWaveSpeed    = 0
+        terr.WaterReflectance  = 0
+        terr.WaterTransparency = 1
+        terr.Decoration        = false
+    end
+end)
+
+pcall(function()
+    game:GetService("Chat"):SetBubbleChatSettings({ Enabled = false })
+end)
+
+-- destroy any Sky under Lighting (ANDYPANDY's AE_NoSky pattern — one-shot, cheap)
+pcall(function()
+    local L = game:GetService("Lighting")
+    local function kSky(s) if s:IsA("Sky") then pcall(function() s:Destroy() end) end end
+    for _, s in ipairs(L:GetChildren()) do kSky(s) end
+    L.ChildAdded:Connect(kSky)
+end)
+
+-- ========== PHASE 2: after game.Loaded, disable FX/anim/light/decal/sound ==========
+task.spawn(function()
+    if not game:IsLoaded() then game.Loaded:Wait() end
+
+    local Pl = game:GetService("Players")
+    local lp = Pl.LocalPlayer or Pl.PlayerAdded:Wait()
+    local RS = game:GetService("RunService")
+
+    local FX_ENABLED = {
+        ParticleEmitter=true, Beam=true, Trail=true, Smoke=true, Fire=true, Sparkles=true,
+        BloomEffect=true, BlurEffect=true, ColorCorrectionEffect=true,
+        SunRaysEffect=true, DepthOfFieldEffect=true,
+        PointLight=true, SpotLight=true, SurfaceLight=true,
+        Atmosphere=true, Clouds=true,
+    }
+    local TRANSP = { Decal=true, Texture=true }
+
+    local function mine(o)
+        local c = lp.Character
+        return c ~= nil and o:IsDescendantOf(c)
+    end
+
+    local hooked = setmetatable({}, { __mode = "k" })
+    local function anim(a)
+        if hooked[a] then return end
+        hooked[a] = true
+        if not mine(a) then
+            pcall(function()
+                for _, tr in ipairs(a:GetPlayingAnimationTracks()) do tr:Stop(0) end
+            end)
+        end
+        a.AnimationPlayed:Connect(function(tr)
+            if not mine(a) then pcall(function() tr:Stop(0) end) end
+        end)
+    end
+
+    local function offProp(o, prop, val)
+        pcall(function() o[prop] = val end)
+        pcall(function()
+            o:GetPropertyChangedSignal(prop):Connect(function()
+                if o[prop] ~= val then o[prop] = val end
+            end)
+        end)
+    end
+
+    local function fx(o)
+        local cn = o.ClassName
+        if FX_ENABLED[cn] then
+            offProp(o, "Enabled", false)
+        elseif TRANSP[cn] then
+            offProp(o, "Transparency", 1)
+        elseif cn == "Explosion" then
+            offProp(o, "Visible", false)
+        elseif cn == "Sound" then
+            if not mine(o) then offProp(o, "Volume", 0) end
+        elseif cn == "Animator" then
+            anim(o)
+        end
+    end
+
+    local function hookTree(root, deep)
+        if not root then return end
+        root.DescendantAdded:Connect(fx)
+        local list = deep and root:GetDescendants() or root:GetChildren()
+        for i, o in ipairs(list) do
+            fx(o)
+            if i % 4000 == 0 then RS.Heartbeat:Wait() end
+        end
+    end
+
+    pcall(hookTree, game:GetService("Lighting"), true)
+    pcall(function() hookTree(workspace.CurrentCamera, true) end)
+    pcall(hookTree, workspace, true)
+    pcall(hookTree, game:GetService("SoundService"), true)
+
+    print("[meerko-turbo] phase 2 (FX/anim/light/decal/sound disable) complete")
+end)
+
+print("[meerko-turbo] phase 0+1 armed (engine flags + nag UI kill)")
+
+-- ================================================================
+-- original df.luau content below
+-- ================================================================
+-- ================================================================
+-- Andrey's TP companions, lifted verbatim from ANDYPANDY (each wrapped so it can't block startup)
+-- (his AeAntiVoid floor is not repeated here: your hub already has it)
+-- ================================================================
+-- [meerko] Andrey's mount code only knows the Witch's Broom; your flyer is the Waverider. First tool you own wins, broom stays first.
+-- Set here (before the hub body runs) because his prologue pre-warm reads it at character spawn; BroomFirstMax is only a ceiling, the loop exits the moment you are mounted.
+if type(_G.AE_CarpetNames)~="table" then _G.AE_CarpetNames={"Witch's Broom","Waverider","Flying Carpet","Flying Bee","Santa's Sleigh","Cupid's Wings","Skeleton Dragon"} end
+if _G.AE_BroomFirstMax==nil then _G.AE_BroomFirstMax=0.5 end
+-- [andrey #11] AE_LiveGameIds: the game's CURRENT grab remotes / stamp offsets / tokens, read from its own client code
+do local G_=getgenv and getgenv()or _G if not G_.AE_LiveGameIds then
+G_.AE_LiveGameIds=function()
+if G_.__AE_LiveIds then return G_.__AE_LiveIds end local __gt0=os.clock()
+local gsc=getscriptclosure or(getgenv and getgenv().getscriptclosure)
+local gk=(debug and debug.getconstants)or getconstants local gp=(debug and debug.getprotos)or getprotos
+if type(gsc)~="function"or type(gk)~="function"or type(gp)~="function"then return nil,"executor has no getscriptclosure/getconstants/getprotos",false end
+local RS=game:GetService("ReplicatedStorage")local cls=RS:FindFirstChild("Classes")local pc=cls and cls:FindFirstChild("PlotClient")
+if not pc then for _,d in ipairs(RS:GetDescendants())do if d.Name=="PlotClient"and d:IsA("ModuleScript")then pc=d break end end end
+if not pc then return nil,"PlotClient not found yet",true end
+local ap=pc:FindFirstChild("AnimalPrompt")
+local GP='^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$'
+local function isG(v)return type(v)=="string"and string.match(v,GP)~=nil end
+local function list(f)local ok,k=pcall(gk,f)local o={}if ok and type(k)=="table"then local ks={}for i in pairs(k)do if type(i)=="number"then ks[#ks+1]=i end end table.sort(ks)for _,i in ipairs(ks)do o[#o+1]=k[i]end end return o end
+local function all(f,acc,dp)acc=acc or{}dp=dp or 0 if dp>14 then return acc end acc[#acc+1]=f local ok,ps=pcall(gp,f)if ok and type(ps)=="table"then for _,q in pairs(ps)do if type(q)=="function"then all(q,acc,dp+1)end end end return acc end
+local function has(k,str)for _,v in ipairs(k)do if v==str then return true end end return false end
+local function guidsOf(k)local g={}for _,v in ipairs(k)do if isG(v)then g[#g+1]=v end end return g end
+local function timed(fns,need)for _,f in ipairs(fns)do local k=list(f)if has(k,"GetServerTimeNow")and(not need or has(k,need))and not has(k,"RemoteEvent")then local off,last,toks,seen=nil,nil,{},{}for _,v in ipairs(k)do if type(v)=="number"and v==math.floor(v)and v>=1 and v<=1000000 then last=v elseif isG(v)and not seen[v]then if#toks==0 then off=last end seen[v]=true toks[#toks+1]=v end end if off and#toks>=1 then return off,toks,f end end end return nil end
+local gu=(debug and debug.getupvalues)or getupvalues
+local function remOf0(f)if type(gu)~="function"or type(f)~="function"then return nil end local ok,ups=pcall(gu,f)if not ok or type(ups)~="table"then return nil end for _,v in pairs(ups)do if typeof(v)=="Instance"and v:IsA("RemoteEvent")then return v end end return nil end
+local ggc=getgc or(getgenv and getgenv().getgc)local isl=islclosure or(getgenv and getgenv().islclosure)
+local function remByTok(tok)if type(ggc)~="function"or not tok then return nil end local ok,objs=pcall(ggc)if not ok or type(objs)~="table"then return nil end for _,f in ipairs(objs)do if type(f)=="function"and(type(isl)~="function"or isl(f))then local okk,k=pcall(gk,f)if okk and type(k)=="table"then local hit=false for _,v in pairs(k)do if v==tok then hit=true break end end if hit then local rm=remOf0(f)if rm then return rm end end end end end return nil end
+local function remOf(f,tok)local r=remOf0(f)if r then return r end local _t=os.clock()r=remByTok(tok)local _ms=math.floor((os.clock()-_t)*1000+0.5)if _ms>=20 then local mk=G_.AE_Mark or _G.AE_Mark if mk then pcall(mk,("grab remote scan in game memory (getgc): %d ms"):format(_ms))end end return r end
+local function reg(tok,rm)if tok and rm then G_.__AE_R=G_.__AE_R or{}G_.__AE_R[tok]=rm end end
+local R={}
+if ap then local okA,ca=pcall(gsc,ap)if okA and type(ca)=="function"then local fns=all(ca)local mg=guidsOf(list(ca))local off,toks,hf=timed(fns,nil)if off then local rm=remOf(hf,toks[1])local id=(rm and rm.Name)or(#mg==1 and mg[1])or nil if id then R.hold={id=id,off=off,tok=toks}reg(toks[1],rm)end end end end
+local okP,cp=pcall(gsc,pc)if okP and type(cp)=="function"then local fns=all(cp)local mg=guidsOf(list(cp))R.plotRemotes=mg local off,toks,tf=timed(fns,"PlotModel")
+local delTok,cnt={},0 for _,f in ipairs(fns)do if f~=cp then local k=list(f)if not has(k,"RemoteEvent")and not has(k,"GetServerTimeNow")then local g=guidsOf(k)if#g==1 and not delTok[g[1]]then delTok[g[1]]=true cnt+=1 end end end end
+if off then local rm=remOf(tf,toks[1])if rm then R.trig={id=rm.Name,off=off,tok=toks}reg(toks[1],rm)end end if cnt==1 then local tk for k2 in pairs(delTok)do tk=k2 end local delId if tk then for _,f2 in ipairs(fns)do if f2~=cp then local k2=list(f2)if has(k2,"RemoteEvent")and has(k2,tk)then local g2=guidsOf(k2)for _,gid in ipairs(g2)do if gid~=tk then delId=gid break end end if not delId and#g2>0 then delId=g2[1]end break end end end end if not delId and#mg>=7 then delId=mg[7]end if delId then R.del={id=delId,tok=tk}end local rmD=tk and remByTok(tk)if rmD then R.del={id=rmD.Name,tok=tk}reg(tk,rmD)end  end pcall(print,("[AE] PlotClient GUIDs: %d  trig=%s  del=%s"):format(#mg,tostring(R.trig and R.trig.id),tostring(R.del and R.del.id)))end
+if not(R.hold or R.trig or R.del)then return nil,("could not read grab remotes (PlotClient has %d remotes)"):format(R.plotRemotes and#R.plotRemotes or-1),false end
+G_.__AE_LiveIds=R do local mk=G_.AE_Mark or _G.AE_Mark if mk then pcall(mk,("grab remotes read from game code in %d ms"):format(math.floor((os.clock()-__gt0)*1000+0.5)))end end
+local function sh(x)return x and string.sub(x,1,8)or"-"end
+pcall(print,("[AE] grab remotes of this server: hold=%s (+%s, %d tokens)  trig=%s (+%s, %d tokens)  deliver=%s (token %s)"):format(sh(R.hold and R.hold.id),tostring(R.hold and R.hold.off),R.hold and#R.hold.tok or 0,sh(R.trig and R.trig.id),tostring(R.trig and R.trig.off),R.trig and#R.trig.tok or 0,sh(R.del and R.del.id),sh(R.del and R.del.tok)))
+return R end
+G_.AE_WaitLiveIds=function()local f=G_.AE_LiveGameIds local why for _=1,60 do local ok,r,w,again=pcall(f)if ok and r then return r end why=ok and w or r if ok and again==false then break end task.wait(0.25)end pcall(warn,"[AE] using built-in grab remotes: "..tostring(why))return nil end
+end _G.AE_LiveGameIds=G_.AE_LiveGameIds _G.AE_WaitLiveIds=G_.AE_WaitLiveIds end
+
+-- start the live read right away so the first grab never waits for it (result is cached in __AE_LiveIds)
+task.spawn(function()
+    local W = _G.AE_WaitLiveIds
+    if type(W) ~= "function" then return end
+    local ok, r = pcall(W)
+    if not (ok and r) and type(_G.AE_Mark) == "function" then
+        pcall(_G.AE_Mark, "grab remotes: could not read them from the game code, using the built-in ones")
+    end
+end)
+
+-- [andrey #8] AE_Mark (load/TP timeline logger -> SXE_LoadLog.txt)
+task.spawn(function()
+do local G_=getgenv and getgenv()or _G if not G_.AE_Mark then local t0=os.clock()local seen,lines,old,wq={},{},"",false
+pcall(function()if isfile and isfile("SXE_LoadLog.txt")then old=readfile("SXE_LoadLog.txt")if#old>30000 then old=string.sub(old,-30000)end end end)
+lines[1]=("=== join %s | game version %s | server %s ==="):format(os.date("%d.%m %H:%M:%S"),tostring(game.PlaceVersion),string.sub(tostring(game.JobId),1,8))
+task.spawn(function()pcall(function()if not game:IsLoaded()then game.Loaded:Wait()end task.wait(0.3)local P=game:GetService("Players")local m=G_.AE_Mark if m then local function at(o)local t={}pcall(function()for k,v in pairs(o:GetAttributes())do table.insert(t,tostring(k).."="..tostring(v))end end)table.sort(t)return#t>0 and table.concat(t,", ")or"none"end local _st=tonumber(workspace:GetAttribute("ServerStartTime"))local _up=_st and("%.0f min"):format((workspace:GetServerTimeNow()-_st)/60)or"?"m(string.sub(("server: %d players, up %s | workspace attributes: %s | ReplicatedStorage attributes: %s"):format(#P:GetPlayers(),_up,at(workspace),at(game:GetService("ReplicatedStorage"))),1,500))end end)end)
+local function flush()wq=false pcall(function()writefile("SXE_LoadLog.txt",(old~=""and old.."\n\n"or"")..table.concat(lines,"\n"))end)end
+G_.AE_Mark=function(name)name=tostring(name)if seen[name]then return end seen[name]=true local line=("%6.2fs after hub start | %6.2fs after join | %s"):format(os.clock()-t0,time(),name)lines[#lines+1]=line pcall(print,"[AE load] "..line)if not wq then wq=true task.delay(0.3,flush)end end
+_G.AE_Mark=G_.AE_Mark G_.AE_Mark("hub start (Pro hub, TP from my_Hub23 14.12)")
+task.spawn(function()if not game:IsLoaded()then game.Loaded:Wait()end G_.AE_Mark("game loaded")local P=game:GetService("Players")local lp=P.LocalPlayer while not lp do task.wait()lp=P.LocalPlayer end local ch=lp.Character or lp.CharacterAdded:Wait()G_.AE_Mark("character spawned")local t=os.clock()while os.clock()-t<30 do local bp=lp:FindFirstChildOfClass("Backpack")if bp and#bp:GetChildren()>0 then G_.AE_Mark("backpack tools in ("..#bp:GetChildren()..")")break end task.wait(0.05)end end)
+end end
+end)
+-- [andrey #2] AE_NoCollideOthers (other players/clones stop colliding with you)
+task.spawn(function()
+if _G.AE_NoCollideOthers~=false then task.spawn(function()if not game:IsLoaded()then game.Loaded:Wait()end local Pl=game:GetService("Players")local RS=game:GetService("RunService")local lp=Pl.LocalPlayer or Pl.PlayerAdded:Wait()local parts={}local function addPart(o)if o:IsA("BasePart")then parts[o]=true end end local function track(m)if not m then return end for _,d in ipairs(m:GetDescendants())do addPart(d)end m.DescendantAdded:Connect(addPart)end local myClone=tostring(lp.UserId).."_Clone"local function isClone(o)return o:IsA("Model")and o.Name~=myClone and string.match(o.Name,"^%d+_Clone$")~=nil end local function onPlayer(pl)if pl==lp then return end if pl.Character then track(pl.Character)end pl.CharacterAdded:Connect(track)end for _,pl in ipairs(Pl:GetPlayers())do onPlayer(pl)end Pl.PlayerAdded:Connect(onPlayer)for _,o in ipairs(workspace:GetChildren())do if isClone(o)then track(o)end end workspace.ChildAdded:Connect(function(o)if isClone(o)then track(o)end end)RS.Stepped:Connect(function()if _G.AE_NoCollideOthers==false then return end for pt in pairs(parts)do if pt.Parent==nil then parts[pt]=nil elseif pt.CanCollide then pt.CanCollide=false end end end)end)end
+end)
+-- [andrey #40] TPSpy (per-TP event log -> SXE_TPSpy.txt)
+task.spawn(function()
+do if _G.__AE_Spy and _G.__AE_Spy.kill then pcall(_G.__AE_Spy.kill)end local me={conns={}}_G.__AE_Spy=me
+local Pl=game:GetService("Players")local RS=game:GetService("RunService")local LP=Pl.LocalPlayer while not LP do task.wait()LP=Pl.LocalPlayer end
+local FILE="SXE_TPSpy.txt"local cur=nil local nTP=0 local stats={ok=0,fail=0}
+local function ping()local ok,p=pcall(LP.GetNetworkPing,LP)return math.floor(((ok and tonumber(p))or 0)*1000+0.5)end
+local function v3(p)return p and string.format("(%.0f,%.0f,%.0f)",p.X,p.Y,p.Z)or"?"end
+local function hrpOf()local c=LP.Character return c and c:FindFirstChild("HumanoidRootPart"),c end
+local function broomState()local hrp,c=hrpOf()if not c then return"no character"end local names=_G.AE_CarpetNames or{"Witch's Broom"}local bp=LP:FindFirstChild("Backpack")local where="NONE"for _,n in ipairs(names)do if c:FindFirstChild(n)then where="in hand"break elseif bp and bp:FindFirstChild(n)then where="in backpack"end end local mv=nil if hrp then for _,n in ipairs({"FlightHold","FlightPower","FlightSpin"})do if hrp:FindFirstChild(n)then mv=n break end end end local hum=c:FindFirstChildOfClass("Humanoid")local ps=hum and hum.PlatformStand return("broom %s, riding=%s%s, SpeedAllowance=%s, prewarm=%s"):format(where,mv and"YES("..mv..")"or"no",ps and" (PlatformStand)"or"",tostring(c:GetAttribute("SpeedAllowance")),tostring(_G.__AE_PrewarmStage))end
+local function write(txt)pcall(function()if not writefile then return end local old=""if isfile and isfile(FILE)then old=readfile(FILE)end if #old>250000 then pcall(writefile,"SXE_TPSpy_old.txt",old)old=""end if appendfile and old~=""then appendfile(FILE,txt)else writefile(FILE,old..txt)end end)end
+local function ev(kind,msg)if not cur then return end local t=os.clock()-cur.t0 cur.ev[#cur.ev+1]=("%s+%5.2f  %s"):format(kind=="!"and"!! "or"   ",t,msg)if kind=="!"then cur.bad=cur.bad or msg end end
+local function finish(result,okFlag)if not cur then return end local s=cur cur=nil if okFlag then stats.ok+=1 else stats.fail+=1 end local tot=os.clock()-s.t0 if _G.AE_StatEnd then task.spawn(pcall,_G.AE_StatEnd,s,result,okFlag,tot)end local L={}L[#L+1]=("\n=== TP #%d  %s  ping %dms->%dms  %s  %.2fs  [%s]"):format(s.n,s.date,s.ping0,ping(),okFlag and"OK"or"FAIL",tot,result)L[#L+1]="   start: "..s.broom L[#L+1]=("   from %s  target %s"):format(s.from,tostring(s.target))for _,e in ipairs(s.ev)do L[#L+1]=e end if not okFlag then L[#L+1]="   VERDICT: "..(s.bad or result)elseif s.bad then L[#L+1]="   note: worked but had problem: "..s.bad end L[#L+1]=("   session totals: %d ok / %d fail"):format(stats.ok,stats.fail)write(table.concat(L,"\n").."\n")_G.AE_SpyLast=table.concat(L,"\n")end
+local function begin(why)if cur then finish("new TP started before end",false)end nTP+=1 local hrp=hrpOf()local tg=_G.AE_TargetPet and _G.AE_TargetPet()cur={n=nTP,t0=os.clock(),date=os.date("%d.%m %H:%M:%S"),ping0=ping(),broom=broomState(),from=v3(hrp and hrp.Position),target=tg and(tostring(tg.name).." "..tostring(tg.plot)..":"..tostring(tg.slot))or"?",ev={},buf={},last=os.clock(),phase="tp"}ev(" ",why)if _G.AE_StatBegin then pcall(_G.AE_StatBegin,cur)end end
+local FAIL={"clone failed","TP retry","TP error","gave up","walk to brainrot failed","grab not done","gtb stopped","grab stopped","not mounted","no speed allowance","pulled back","missed, flying","error"}
+local lastMsg,lastAt="",-1 local function onMark(s)s=tostring(s or"")if s==lastMsg and os.clock()-lastAt<0.05 then return end lastMsg,lastAt=s,os.clock()do local jf=_G.__AE_JoinFire if type(jf)~="table"or jf.job~=game.JobId then jf={job=game.JobId}_G.__AE_JoinFire=jf end if jf.first==nil then if string.find(s,"speed allowance came",1,true)then jf.first="ok"elseif string.find(s,"speed allowance NOT came",1,true)then jf.first="no"end end if jf.first=="no"and not jf.warned and string.find(s,"TP retry",1,true)and string.find(s,"grapple got no speed allowance",1,true)then jf.warned=true task.defer(function()if _G.AE_Mark then _G.AE_Mark("strict server: first grapple got no speed allowance and every refire failed too, hop servers")end if _G.AE_Banner then _G.AE_Banner("STRICT SERVER  -  HOP","grapple gives no speed allowance on this server","red",5)end end)end if jf.first=="no"and not jf.warned then local pb=tonumber(string.match(s,"pulled back (%d+) studs")or string.match(s,"clone put you (%d+) studs"))if pb and pb>=50 then jf.warned=true task.defer(function()if _G.AE_Mark then _G.AE_Mark(("strict server: first grapple got no speed allowance and the TP was pulled back %d studs, hop servers"):format(pb))end if _G.AE_Banner then _G.AE_Banner("STRICT SERVER  -  HOP","first grapple got no speed allowance and the TP was pulled back","red",5)end end)end end end if string.find(s,"TP start",1,true)then begin("TP start")return end if not cur and(string.find(s,"gtb from Steal Target",1,true)or string.find(s,"redo at brainrot",1,true)or string.find(s,"gtb start",1,true))then begin("GTB only: "..s)end if not cur then return end cur.last=os.clock()local bad=false for _,k in ipairs(FAIL)do if string.find(s,k,1,true)then bad=true break end end if string.find(s,"clone",1,true)then cur.phase="clone"elseif string.find(s,"gtb",1,true)then cur.phase="gtb"elseif string.find(s,"grab",1,true)then cur.phase="grab"elseif string.find(s,"flying",1,true)or string.find(s,"hop TP",1,true)or string.find(s,"velocity",1,true)then cur.phase="flying"end local hrp=hrpOf()ev(bad and"!"or" ",s..(hrp and("   @"..v3(hrp.Position))or""))if string.find(s,"STOLEN (carrying",1,true)then finish("STOLEN",true)elseif string.find(s,"gave up",1,true)or string.find(s,"TP retry",1,true)then finish(s,false)elseif string.find(s,"grab not done",1,true)then cur.grabFailAt=os.clock()end end
+local wrapped local function wrap()local f=_G.AE_Mark if f and f~=wrapped then local orig=f wrapped=function(s,...)pcall(onMark,s)return orig(s,...)end _G.AE_Mark=wrapped end end wrap()
+me.conns[#me.conns+1]=LP:GetAttributeChangedSignal("Stealing"):Connect(function()if cur and LP:GetAttribute("Stealing")==true then ev(" ","Stealing attribute ON")finish("STOLEN",true)end end)
+local watched=nil local function watchChar(c)if not c or watched==c then return end watched=c me.conns[#me.conns+1]=c:GetAttributeChangedSignal("SpeedAllowance"):Connect(function()ev(" ","SpeedAllowance -> "..tostring(c:GetAttribute("SpeedAllowance")))end)local hum=c:FindFirstChildOfClass("Humanoid")or c:WaitForChild("Humanoid",5)if hum then me.conns[#me.conns+1]=hum.StateChanged:Connect(function(_,new)if new==Enum.HumanoidStateType.Ragdoll or new==Enum.HumanoidStateType.FallingDown or new==Enum.HumanoidStateType.Dead then ev("!","humanoid state "..new.Name.." (hit / knocked?)")end end)end local hrp=c:FindFirstChild("HumanoidRootPart")or c:WaitForChild("HumanoidRootPart",5)if hrp then me.conns[#me.conns+1]=hrp.ChildAdded:Connect(function(o)if o.Name=="FlightHold"or o.Name=="FlightPower"then ev(" ","broom riding ON ("..o.Name..")")end end)me.conns[#me.conns+1]=hrp.ChildRemoved:Connect(function(o)if o.Name=="FlightHold"or o.Name=="FlightPower"then ev(" ","broom riding OFF ("..o.Name..") during "..(cur and cur.phase or"?"))end end)end end
+me.conns[#me.conns+1]=LP.CharacterAdded:Connect(function(c)if cur then ev("!","character respawned / died")finish("character died",false)end task.defer(watchChar,c)end)if LP.Character then task.spawn(watchChar,LP.Character)end
+local prev,prevT=nil,0 local stillSince=nil
+me.conns[#me.conns+1]=RS.Heartbeat:Connect(function()local hrp=hrpOf()if not cur or not hrp then prev=nil return end local now=os.clock()local p=hrp.Position if prev then local d=(p-prev).Magnitude if d>8 then local back=nil for i=#cur.buf,1,-1 do local b=cur.buf[i]if now-b.t>0.08 and(b.p-p).Magnitude<4 then back=b break end end if back and cur.lagAt and now-cur.lagAt<0.6 and d<25 then back=nil end if back then cur.lagAt=now _G.__AE_LagAt=now ev("!",("LAG BACK during %s: pulled %.1f studs back to where you were %.2fs ago %s -> %s"):format(cur.phase,d,now-back.t,v3(prev),v3(p)))cur.lag=(cur.lag or 0)+1 if d>=50 then pcall(function()local jf=_G.__AE_JoinFire if type(jf)=="table"and jf.job==game.JobId and jf.first=="no"and not jf.warned then jf.warned=true if _G.AE_Mark then _G.AE_Mark(("strict server: first grapple got no speed allowance and the TP was pulled back %.0f studs, hop servers"):format(d))end if _G.AE_Banner then _G.AE_Banner("STRICT SERVER  -  HOP","first grapple got no speed allowance and the TP was pulled back","red",5)end end end)end else ev(" ",("jump %.1f studs %s -> %s"):format(d,v3(prev),v3(p)))end end end if _G.__AE_VelFlying and cur.phase~="grab"then local v=hrp.AssemblyLinearVelocity.Magnitude if v<3 then stillSince=stillSince or now if now-stillSince>0.6 and not cur.stuckMarked then cur.stuckMarked=true ev("!","STUCK while flying (speed < 3 for 0.6s) during "..cur.phase)end else stillSince=nil end else stillSince=nil end cur.buf[#cur.buf+1]={t=now,p=p}while #cur.buf>0 and now-cur.buf[1].t>1.5 do table.remove(cur.buf,1)end prev,prevT=p,now if cur.grabFailAt and now-cur.grabFailAt>4 then finish("grab not done (no STOLEN after 4s more)",false)elseif now-cur.t0>20 then finish("timeout 20s (no STOLEN, no end mark)",false)elseif not _G.__AE_TPStarted and not _G.__AE_Holding and not _G.__AE_VelFlying and now-cur.last>4 then finish("TP ended without STOLEN",false)end end)
+task.spawn(function()while not me.stop do wrap()task.wait(0.5)end end)
+_G.AE_SpyFile=FILE
+me.kill=function()me.stop=true for _,c in ipairs(me.conns)do pcall(function()c:Disconnect()end)end end end
+end)
+-- [andrey #43] TPStats (per-TP stats -> AE_TPStats.jsonl)
+task.spawn(function()
+task.spawn(function()
+local Pl=game:GetService("Players")local RS=game:GetService("RunService")local HS=game:GetService("HttpService")
+local LP=Pl.LocalPlayer while not LP do task.wait()LP=Pl.LocalPlayer end
+local FILE="AE_TPStats.jsonl"
+local function pingMs()local ok,p=pcall(LP.GetNetworkPing,LP)return math.floor(((ok and tonumber(p))or 0)*1000+0.5)end
+local function r2(x)return x and math.floor(x*100+0.5)/100 or nil end
+local function append(line)pcall(function()if not writefile then return end local old=""if isfile and isfile(FILE)then old=readfile(FILE)end if #old>800000 then pcall(writefile,"AE_TPStats_old.jsonl",old)old=""end if appendfile and old~=""then appendfile(FILE,line.."\n")else writefile(FILE,old..line.."\n")end end)end
+local function enc(t)local ok,s=pcall(HS.JSONEncode,HS,t)return ok and s or nil end
+local job=string.sub(game.JobId,1,8)
+task.delay(3,function()local up=tonumber(workspace:GetAttribute("ServerStartTime"))local j=enc({type="join",date=os.date("%d.%m %H:%M:%S"),job=job,pv=game.PlaceVersion,players=#Pl:GetPlayers(),ping=pingMs(),upMin=up and math.floor((os.time()-up)/60)or nil,fps=r2(1/math.max(1e-3,RS.Heartbeat:Wait()))})if j then append(j)end end)
+local st=nil
+_G.AE_StatBegin=function(cur)
+st={cur=cur,t0=cur.t0,frames=0,dropN=0,dropWorst=0,drops={},pingMin=pingMs(),pingMax=pingMs(),lastPing=0,ph={},hist={},trace={},lastTr=-1,cmdMin=nil,cmdMax=nil,slowT=0,slowN=0,inSlow=false}
+end
+local function phOf(name)local p=st.ph[name]if not p then p={n=0,vSum=0,vMax=0,winMax=0,t=0}st.ph[name]=p end return p end
+RS.Heartbeat:Connect(function(dt)
+if not st then return end
+local ok=pcall(function()
+local now=os.clock()local t=now-st.t0
+st.frames+=1
+local phase=(st.cur and st.cur.phase)or"tp"
+if dt>0.05 then st.dropN+=1 local ms=math.floor(dt*1000+0.5)if ms>st.dropWorst then st.dropWorst=ms end if#st.drops<12 then st.drops[#st.drops+1]={t=r2(t),ms=ms,phase=phase}end end
+if now-st.lastPing>0.25 then st.lastPing=now local p=pingMs()if p<st.pingMin then st.pingMin=p end if p>st.pingMax then st.pingMax=p end end
+local c=LP.Character local hrp=c and c:FindFirstChild("HumanoidRootPart")if not hrp then return end
+local pos=hrp.Position local v=hrp.AssemblyLinearVelocity local hv=Vector3.new(v.X,0,v.Z).Magnitude
+local p=phOf(phase)p.n+=1 p.vSum+=hv if hv>p.vMax then p.vMax=hv end p.t+=dt
+local h=st.hist h[#h+1]={t=now,p=pos}while#h>1 and now-h[1].t>0.11 do table.remove(h,1)end
+if#h>1 then local w=(pos-h[1].p).Magnitude if w>p.winMax then p.winMax=w end end
+local flying=_G.__AE_VelFlying==true
+local cmd=flying and tonumber(_G.AE_TPSpeed)or nil
+if cmd then if not st.cmdMin or cmd<st.cmdMin then st.cmdMin=cmd end if not st.cmdMax or cmd>st.cmdMax then st.cmdMax=cmd end
+ if hv<cmd*0.5 then st.slowT+=dt if not st.inSlow then st.inSlow=true st.slowN+=1 end else st.inSlow=false end
+else st.inSlow=false end
+if t-st.lastTr>=0.1 and#st.trace<60 then st.lastTr=t st.trace[#st.trace+1]={r2(t),math.floor(pos.X+0.5),math.floor(pos.Y+0.5),math.floor(pos.Z+0.5),math.floor(hv+0.5),cmd and math.floor(cmd)or 0,string.sub(phase,1,2)}end
+end)
+if not ok then st=nil end
+end)
+local function num(x)return tonumber(x)end
+_G.AE_StatEnd=function(s,result,okFlag,tot)
+local S=st st=nil
+local rec={type="tp",n=s.n,date=s.date,job=job,pv=game.PlaceVersion,ok=okFlag==true,result=tostring(result),dur=r2(tot),ping0=s.ping0,ping1=pingMs(),from=s.from,target=s.target,bad=s.bad,holdBack=tonumber(_G.AE_GrabHoldBack)or tonumber(_G.__AE_HoldBackNow)or 0.9,
+ speeds={},lagbacks={},pulls={},reholds=0,kind="fly"}
+for _,line in ipairs(s.ev or{})do
+ local tS,msg=string.match(line,"^...%+%s*([%d%.]+)%s+(.*)$")local t=num(tS)
+ if t and msg then
+  local function at(k)if rec[k]==nil then rec[k]=t end end
+  if string.find(msg,"grapple fired",1,true)then at("grappleAt")end
+  if string.find(msg,"SpeedAllowance -> nil",1,true)then rec.saEnd=t elseif string.find(msg,"SpeedAllowance -> ",1,true)then at("saAt")end
+  local rk,rsp=string.match(msg,"route (%S+): TP speed (%d+)")if rk then rec.route=rk rec.routeSpeed=num(rsp)end
+  local sp=string.match(msg,"^TP speed (%d+)")if sp then rec.speeds[#rec.speeds+1]=num(sp)end
+  local b,f=string.match(msg,"target base (%d+) %(floor (%d)%)")if b then rec.base=num(b)rec.floor=num(f)end
+  local k=string.match(msg,"hop TP %(([^),]+)")if k then rec.kind=k end
+  if string.find(msg,"far base",1,true)then rec.kind="fly (far, no hop)"end
+  local hj,hs,hh,hr=string.match(msg,"hop TP: (%d+) CFrame jumps, (%d+) studs, holds (%d+) ms, (%a+)")if hj then rec.hop={jumps=num(hj),studs=num(hs),holdMs=num(hh),res=hr}end
+  local cd=string.match(msg,"clone delay ([%d%.]+)s")if cd then rec.cloneDelay=num(cd)end
+  local ca=string.match(msg,"clone appeared (%d+) ms after use")if ca then rec.useAt=r2(t-num(ca)/1000)rec.appearAt=t end
+  if string.find(msg,"item used: Quantum Cloner",1,true)then at("useAt")end
+  if string.find(msg,"clone swap done",1,true)then at("swapAt")end
+  if string.find(msg,"gtb start",1,true)then at("gtbAt")end
+  local gs=string.match(msg,"gtb cframe: (%d+) studs")if gs then rec.gtbStuds=num(gs)end
+  if string.find(msg,"safe way",1,true)or string.find(msg,"walk",1,true)and string.find(msg,"gtb",1,true)then rec.gtbWalk=true end
+  if string.find(msg,"grab hold start",1,true)then at("arriveAt")end
+  if string.find(msg,"grab try start",1,true)then at("holdAt")end
+  if string.find(msg,"hold again",1,true)then rec.reholds+=1 end
+  if string.find(msg,"Stealing attribute ON",1,true)then at("stolenAt")end
+  if string.find(msg,"not stealable",1,true)or string.find(msg,"someone has it",1,true)then rec.notStealable=true end
+  if string.find(msg,"pressed a move key",1,true)then rec.userKeys=true end
+  local lp,ls,la=string.match(msg,"LAG BACK during (%a+): pulled ([%d%.]+) studs back to where you were ([%d%.]+)s ago")
+  if lp then rec.lagbacks[#rec.lagbacks+1]={t=t,phase=lp,studs=num(ls),ago=num(la)}end
+  local pb=string.match(msg,"pulled back (%d+) studs")or string.match(msg,"clone put you (%d+) studs")
+  if pb then rec.pulls[#rec.pulls+1]={t=t,studs=num(pb),what=string.sub(msg,1,60)}end
+ end
+end
+if rec.saAt and rec.useAt then rec.saToUse=r2(rec.useAt-rec.saAt)end
+if rec.useAt and rec.swapAt then rec.useToSwap=r2(rec.swapAt-rec.useAt)end
+if rec.holdAt and rec.stolenAt then rec.holdToStolen=r2(rec.stolenAt-rec.holdAt)end
+if rec.saEnd and rec.swapAt then rec.saLeftAtSwap=r2(rec.saEnd-rec.swapAt)end
+if S then
+ rec.fps=r2(S.frames/math.max(0.05,tot))rec.frameDrops=S.dropN rec.worstFrameMs=S.dropWorst rec.drops=S.drops
+ rec.pingMin=S.pingMin rec.pingMax=S.pingMax rec.askSpeedMin=S.cmdMin rec.askSpeedMax=S.cmdMax rec.slowdowns=S.slowN rec.slowSec=r2(S.slowT)
+ rec.phases={}for name,p in pairs(S.ph)do rec.phases[name]={sec=r2(p.t),vAvg=p.n>0 and math.floor(p.vSum/p.n+0.5)or 0,vMax=math.floor(p.vMax+0.5),studsPerCheckMax=math.floor(p.winMax+0.5)}end
+ rec.trace=S.trace
+end
+local j=enc(rec)if j then append(j)end
+end
+end)
+end)
+
+
+if string.sub([=[
+return true
+]=],1,2)=="@@"then warn("vantage: this is the unbuilt source (ui2\\main.luau). Run the built file instead.")return end do local Players=game:GetService("Players")local ST={}_G.AE_ST=ST local genv=(getgenv and getgenv())or _G local lines,ests,n={},{},0 local cur,watch=nil,nil local function lp()return Players.LocalPlayer end local function ping()local p=lp()local ok,v=pcall(
+function()return p:GetNetworkPing()end)return(ok and type(v)=="number")and v or 0 end local function dist(prompt)local ok,d=pcall(function()local hrp=lp().Character.HumanoidRootPart local par=prompt.Parent local pos=par:IsA("Attachment")and par.WorldPosition or par.Position return(pos-hrp.Position).Magnitude end)return ok and d or-1 end local function write()pcall(writefile,"aeterna_steal_timing.txt"
+,table.concat(lines,"\n"))end local function median(t)if#t==0 then return 0 end local s=table.clone(t)table.sort(s)return s[math.ceil(#s/2)]end lines[1]="est = Stealing seen - ping (~ when the accepted trigger left you). cutoff ~= lowest est"pcall(function()if isfile and readfile and isfile("aeterna_steal_timing.txt")then local old=string.split(readfile("aeterna_steal_timing.txt"),"\n")for i=1,#old
+do if old[i]~=""and old[i]~=lines[1]then lines[#lines+1]=old[i]end end while#lines>250 do table.remove(lines,2)end end end)local exInfo="?"pcall(function()local genv=(getgenv and getgenv())or{}local function has(n)return type(rawget(genv,n)or getfenv()[n])=="function"end local nm=identifyexecutor and select(1,identifyexecutor())or(getexecutorname and getexecutorname())or"?"local miss={}for _,n in ipairs(
+{"getconnections","getgc","getscriptclosure","firesignal"})do if not has(n)then miss[#miss+1]=n end end if not((debug and debug.getupvalues)or has("getupvalues"))then miss[#miss+1]="getupvalues"end if not(debug and debug.getmemorycategory and debug.setmemorycategory)then miss[#miss+1]="memorycategory"end exInfo=tostring(nm)..(#miss>0 and(" | MISSING "..table.concat(miss,","))or" | all steal functions there"
+)end)lines[#lines+1]=os.date("%H:%M:%S").."  --- run | PlaceVersion "..tostring(game.PlaceVersion).." | "..exInfo write()task.spawn(function()while not lp()do task.wait()end lp():GetAttributeChangedSignal("Stealing"):Connect(function()if watch and not watch.stealAt and lp():GetAttribute("Stealing")then watch.stealAt=os.clock()-watch.t0 watch.dEnd=dist(watch.prompt)end end)end)function ST.spamFrom(def
+)local v=rawget(genv,"AE_SpamFrom")return type(v)=="number"and v or def end local function holdCtx()local s={}local now=os.clock()if _G.__AE_HoldWhy~=nil then s[#s+1]=tostring(_G.__AE_HoldWhy)end local sw=_G.__AE_SwapAt if type(sw)=="number"and now-sw<30 then s[#s+1]=string.format("swap +%.2f",now-sw)end local ar=_G.__AE_ArrAt if type(ar)=="number"and tick()-ar<30 then s[#s+1]=string.format("arrived +%.2f"
+,tick()-ar)end local h=_G.__AE_HopInfo if type(h)=="table"and type(h.at)=="number"and now-h.at<30 then s[#s+1]=string.format("hop %.0f studs in %.2fs at %s",tonumber(h.len)or-1,tonumber(h.dur)or-1,tostring(h.speed))end local ok,v=pcall(function()return lp().Character.HumanoidRootPart.AssemblyLinearVelocity.Magnitude end)if ok and type(v)=="number"then s[#s+1]=string.format("moving %.1f",v)end return
+#s>0 and(" | at hold: "..table.concat(s,", "))or""end function ST.hold(prompt,spamFrom,bd,way)cur={ctx=holdCtx(),way=way or"plain",t0=os.clock(),prompt=prompt,d0=dist(prompt),ping=ping(),trigs=0,first=nil,last=nil,spam=spamFrom or ST.spamFrom(0.8),bd=bd or 0,}watch=cur end function ST.trig()local c=cur if not c then return end local e=os.clock()-c.t0 c.trigs+=1 c.first=c.first or e c.last=e end function
+ST.done()local c=cur cur=nil if not c then return end task.spawn(function()local t=os.clock()while not c.stealAt and os.clock()-t<0.8 do task.wait()end n+=1 if c.stealAt then local est=c.stealAt-c.ping ests[#ests+1]=est local lo=math.huge for _,v in ests do lo=math.min(lo,v)end lines[#lines+1]=string.format("#%d OK   Stealing@%.3fs ping %.3f est %.3f | trig first %.3f last %.3f x%d | spamFrom %.2f way %s bd %.2f | dist hold %.1f end %.1f | med %.3f min %.3f (n=%d)"
+,n,c.stealAt,c.ping,est,c.first or-1,c.last or-1,c.trigs,c.spam,c.way,c.bd,c.d0,c.dEnd or-1,median(ests),lo,#ests)..c.ctx else lines[#lines+1]=string.format("#%d FAIL no Stealing | ping %.3f | trig first %.3f last %.3f x%d | spamFrom %.2f way %s bd %.2f | dist hold %.1f now %.1f",n,c.ping,c.first or-1,c.last or-1,c.trigs,c.spam,c.way,c.bd,c.d0,dist(c.prompt))..c.ctx end if#lines>300 then table.remove(
+lines,3)end write()end)end end do local function isErr(o)local n=string.lower(o.Name)return n:find("error",1,true)~=nil or n:find("popup",1,true)~=nil end local function hide(o)if not isErr(o)then return end pcall(function()if o:IsA("GuiObject")then o.Visible=false elseif o:IsA("LayerCollector")then o.Enabled=false end end)end local function watch(root)if not root then return end for _,d in ipairs(
+root:GetDescendants())do hide(d)end root.DescendantAdded:Connect(function(d)task.defer(hide,d)end)end task.spawn(function()pcall(function()local LP=game:GetService("Players").LocalPlayer or game:GetService("Players").PlayerAdded:Wait()watch(LP:FindFirstChildOfClass("PlayerGui")or LP:WaitForChild("PlayerGui",10))end)end)task.spawn(function()pcall(function()watch(game:GetService("CoreGui"):WaitForChild(
+"RobloxPromptGui",30))end)end)end local __aeLoaderOk=(function()local a={cache={}}do do local function b()return function(a)local b=game:FindFirstChildOfClass(a)while not b do task.wait()b=game:FindFirstChildOfClass(a)end return b end end function a.a()local c=a.cache.a if not c then c={c=b()}a.cache.a=c end return c.c end end do local function b()local a={AMPVerifiedTelemetryHundredthsPercentage="0"
+,AdIntegrationEventsThrottlePointsHundredthsPercent="0",AdIntegrationImpressionEventThrottleEventIngestHundredthsPercent="0",AdIntegrationViewableTimeEventThrottleEventIngestHundredthsPercent="0",AdditionalPrePauseStatsHundredthsPercentage="0",AnalyticsCDNProbeInfluxPermyriad="0",AnalyticsForXBoxCrash_JoinInfluxHundredthsPercentage="0",AnalyticsNS1CDNProbeChancePercent="0",AppConfigurationTelemetryNewEventsThrottleHundredthsPercent
+="0",AppConfigurationTelemetryThrottleHundredthsPercent="0",AssetRequestPointsHundredthsPercent="0",AssetRequestStatsHundredthsPercent="0",AssetResolutionWorkflowStatsHundredthsPercent="0",AssetResolutionWorkflowTelemetryFailureEventThrottleHundredthsPercent="0",AssetServiceComposeDecalAsyncLoggingHundredthsPercentage="0",AssetWorkflowTelemetryEventThrottleDeferredAssetsPerMillionth="0",AssetWorkflowTelemetryEventThrottlePerMillionth
+="0",AtlasOverflowReportHundredthsPercent2="0",AvatarChatSubsessionStatsEventThrottleHundrethsPercentV2="0",AvatarFacechatLODCameraDisableTelemetryThrottleHundrethsPercent="0",AvatarFacechatPipelinePerformanceTelemetryThrottleHundrethsPercent="0",AvatarFacechatReplicationOverRCCTelemetryThrottleHundrethsPercent="0",BadgesApiUsageTelemetryHundredthsPercent="0",BatchAssetAPIWorkflowStatsHundredthsPercent
+="0",BatchLogMessageIngestHundredthsPercent="0",BgUpdateRedirectsHttpErrInfluxHundredthsPercentage="0",BrandProjectDecisionTelemetryThrottleHundredths="0",BrowserTrackerIdTelemetryThrottleHundredthsPercent="0",CEVLowMemoryWarningIgnoredTelemetryThrottleHundredthsPercent="0",CEVLowMemoryWarningTelemetryThrottleHundredthsPercent="0",CLI179323ReportHundredthsPercent="0",CLI193954AddCsgDictionaryServiceTelemetrySessionEventHundredths
+="0",CLI202494ReportThrottleHundredthsPercent="0",CLI46794SendInputTelemetryHundredthsPercentage="0",CLI52064InfluxHundredthsPercentage="0",CLI61964InfluxThresholdHundredths="0",CaaTelemetryThrottleHundredthsPercent="0",CafTelemetryIntegrationAppLaunchTelemetryThrottleHundredthsPercent="0",CanvasGroupRenderPath_ReportHundredthsPercent="0",CapabilityErrorDetailedEventIngestHundredthsPercentage="0",CapabilityErrorDetailedPointsHundredthsPercentage
+="0",CapabilityRegularUseEventIngestHundredthsPercentage="0",CapabilityRegularUsePointsHundredthsPercentage="0",CapabilityTelemetryThrottleHundredthsPercent="0",CapabilityUnassignedUseEventIngestHundredthsPercentage="0",CapabilityUnassignedUsePointsHundredthsPercentage="0",CharacterLoadingEventConnectionTelemetryThrottleHundredthsPercent="0",ClientConnectionAttemptResultPointsThrottleHundredthsPercent
+="0",ClientLightingTechnologyChangedTelemetryHundredthsPercent="0",ClientNetworkInfluxHundredthsPercentage="0",ClientReplicatorStatsEventsThrottleHP="0",ClientReportInitExpJobStatsHundredthPercent="0",ClientReportLuaConnectionSignalsInfluxHundrethsPercentage="0",ClientSideUserHashingTelemetryThrottleHundredthsPercent="0",ClientStatsWithFacsBWPerHundPercent="0",CollectAnalyticsForSystemMenu="false",
+CollectSessionBatteryTelemetry="false",CollectionServicePerformanceTelemetryThrottleHP="0",CollectionsQueryUsageTelemetryEnabled="false",ComponentManagerTelemetryThrottleHundrethsPercent="0",ComponentMapLiveStatsThrottleHundredthsPercent="0",ConfigModuleRequireAttemptReportHundredthsPercentage="0",ConnectionClosedPointsThrottleHundredthsPercent="0",ContentProviderPreloadHangTelemetryHundredthsPercentage
+="0",CookieProtocolAnalyticsHundredthsPercentage="0",CookieProtocolAnalyticsPriorityHundredthsPercentage="0",CoreGuiRenderOverflowKicksReportHundredthsPercent="0",CoreScriptTelemetryDownSamplingThousandthsPercent="0",CoreScriptsAnalyticsHundredthsPercentage="0",CrashUploadForceFullPercentagePlaceId="0",CrashUploadToBacktracePercentage="0",CrashUploadToSentryWindowsPercentage="0",CsgOperationMetricsHundredthsPercentage
+="0",DPJProgressHaltReportThrottleHP="0",DataModelPatcherErrorInfluxHundredthsPercentage="0",DataModelPatcherFunnelInfluxHundredthsPercentage="0",DataPingTracerFpsInfoThrottleHundredthsPercent="0",DataStoreInfluxReportNonParsableDataPerMyriad="0",DataStoreInfluxReportNonParsableDataPerMyriadWithKey="0",DestroyedModuleRequireReportHundredthsPercentage="0",DetailedBandwidthStatsInfluxHundrethsPercentage
+="0",DisconnectReasonDiagThrottlePercent="0",DownloadBandwidthNetworkIdFailInfluxHundredthsPercentage="0",DragDetectorDragAnalyticsThrottleHundredthsPercent="0",DynamicReloaderFailureInfluxHundrethsPercentage="0",DynamicReloaderFileFailureInfluxHundrethsPercentage="0",DynamicTextureManagerReportingHundredthsPercent="0",EditableImageEventStreamReportPercent="0",EditableImageInitLoggingHundredthsPercentage
+="0",EditableMemoryTelemetryHundredthsPercentage="0",EditableMeshAPIUsageLoggingHundredthsPercentage="0",EditableMeshInitLoggingHundredthsPercentage="0",EditableMeshRuntimeErrorLoggingHundredthsPercentage="0",EditableMeshSessionLoggingHundredthsPercentage="0",EditableMeshUnpublishLoggingHundredthsPercentage="0",EditableSessionTelemetryHundredthsPercentage="0",EmitFSSizeTelemetry="false",EmitFSUploadTelemetry
+="false",EmitOpTypeInRCCTelemetry="false",EmitSSSnapSizeTelemetry="false",EnableAdRewardNotificationTelemetry="false",EnableAnimatorApiTelemetryToGrafana="false",EnableAudioPlayerTelemetry2="false",EnableAvatarChangeTelemetryJoinDelay="false",EnableAvatarFacechatReplOverRCCTelemetry="false",EnableCCLAbilityUsageTelemetry="false",EnableCCLCustomAbilityPointsSampling="false",EnableCCLLibraryLoadTelemetry
+="false",EnableCanvasGroupRenderPathTelemetry2="false",EnableCppSoundTelemetry7="false",EnableCrossExperienceVoiceIgnoreLowMemoryWarningTelemetry="false",EnableDLICAdoptionTelemetry="false",EnableDeprecatedPerformPurchaseTelemetry="false",EnableDesktopWebViewTelemetry="false",EnableDesktopWebViewTelemetryUrlField="false",EnableForceOTAAnalytics="false",EnableInExperienceAvatarChangeTelemetry="false"
+,EnableLogCullingTelemetryForControl="false",EnableModifiedAudioTelemetry="false",EnablePartyVoiceMemoryPhaseTelemetry="false",EnablePaymentsProtocolPerformSubscriptionPurchaseTelemetry="false",EnablePerfDataGatherTelemetry2="false",EnablePerfStatsAPI="false",EnablePlayersGetFriendsAsyncTelemetry="false",EnablePreloadingTelemetry="false",EnableRobloxSubscriptionPurchaseEngineTelemetry="false",EnableUploadTelemetry
+="false",EnableWebGameJoinBtidTelemetry="false",EnableWebLoginTokenTelemetry="false",EngineStabilityRandomDeferReportingPercentage="0",EngineStabilityReportThrottleHundredthsPercent="0",EphemeralStatsInfluxReportingPriorityHundredthsPercent="0",EphemeralStatsInfluxReportingThrottleHundredthsPercent="0",EventIngestInstrumentThrottleHundrethsPercent="0",ExtractPackageDefinition_DehydrationGameRccPointsHundredthsPercent
+="0",ExtractPackageDefinition_DehydrationTelemetryHundredthsPercent="0",ExtractPackageDefinition_HydrationGameRccPointsHundredthsPercent="0",ExtractPackageDefinition_HydrationTelemetryHundredthsPercent="0",FrustumPerfTelemetryThrottleHP="0",GamePassPurchaseAnalyticsThrottleHundredthsPercent="0",GamePhysicsMetricsReportingHundredthsPercentage="0",GetDiskUsageSamplingPercent="0",GpuHDRSupportReportThrottleHundredthsPercent
+="0",GraphicsVulkanAnalyticsHundredthPercent="0",
+...
